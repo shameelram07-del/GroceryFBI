@@ -10,7 +10,13 @@ Finds the cheapest place to do the household grocery shop in Auckland.
 python3 price_test.py
 ```
 
-Copy `home.example.json` to `home.json` and put in your home's latitude and longitude, your car's fuel use and the fuel price. `home.json` is never committed, so your address stays private.
+That uses Mum's Haval Jolion for fuel. For the Outlander:
+
+```bash
+python3 price_test.py me
+```
+
+Copy `home.example.json` to `home.json` and put in your home's latitude and longitude, and the fuel price. `home.json` is never committed, so your address stays private.
 
 Notes:
 - Prices are read live from the supermarkets' websites, so this can break if they change their sites.

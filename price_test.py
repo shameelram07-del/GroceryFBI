@@ -5,7 +5,8 @@ Woolworths, then prints each store's basket total, the cheapest one-store
 shop, and the round-trip fuel cost from home.
 
 Usage:
-    python3 price_test.py
+    python3 price_test.py        # Mum's Jolion
+    python3 price_test.py me     # the Outlander
 
 Your home location goes in home.json (not committed, see home.example.json).
 Standard library only, no installs needed.
@@ -139,17 +140,27 @@ class Woolworths:
         return None
 
 
-def load_settings():
+# Fuel use (litres per 100 km, combined) for the household's cars.
+CARS = {
+    "mum": ("Mum's Haval Jolion 2024 Ultra", 8.1),
+    "me": ("2025 Mitsubishi Outlander", 8.0),
+}
+
+
+def load_settings(car_key):
+    name, l100 = CARS.get(car_key, CARS["mum"])
     path = os.path.join(HERE, "home.json")
     if not os.path.exists(path):
-        return None, 8.0, 3.00
+        return None, name, l100, 3.00
     s = json.load(open(path))
     home = (s["lat"], s["lon"]) if "lat" in s else None
-    return home, float(s.get("litres_per_100km", 8.0)), float(s.get("fuel_price_per_litre", 3.00))
+    return home, name, l100, float(s.get("fuel_price_per_litre", 3.00))
 
 
 def main():
-    home, l100, fuel = load_settings()
+    car_key = sys.argv[1].lower() if len(sys.argv) > 1 else "mum"
+    home, car, l100, fuel = load_settings(car_key)
+    print(f"Driving: {car} ({l100} L/100km, fuel ${fuel:.2f}/L)\n")
     chains = [
         Foodstuffs("Pak'nSave", "www.paknsave.co.nz", "api-prod.paknsave.co.nz", "Manukau"),
         Foodstuffs("New World", "www.newworld.co.nz", "api-prod.newworld.co.nz", "Papatoetoe"),
