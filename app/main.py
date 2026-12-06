@@ -10,7 +10,12 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import ai, compare, db
+import time
+import urllib.parse
+import urllib.request
+
+from . import ai, compare, db, jobs, push
+from .prices import CHAINS, km
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -26,11 +31,20 @@ db.init()
 
 
 def settings():
+    """(home (lat, lon), fuel price per litre). Home comes from env vars or home.json."""
+    s = {}
     path = os.path.join(ROOT, "home.json")
-    if not os.path.exists(path):
-        raise HTTPException(500, "home.json is missing. Copy home.example.json to home.json and set your location.")
-    s = json.load(open(path))
-    return (s["lat"], s["lon"]), float(s.get("fuel_price_per_litre", 3.0))
+    if os.path.exists(path):
+        s = json.load(open(path))
+    lat, lon = os.environ.get("HOME_LAT", s.get("lat")), os.environ.get("HOME_LON", s.get("lon"))
+    if lat is None or lon is None:
+        raise HTTPException(500, "Home location isn't set. Set HOME_LAT and HOME_LON, or create home.json.")
+    fuel = db.get_settings().get("fuel_price") or s.get("fuel_price_per_litre", 3.0)
+    return (float(lat), float(lon)), float(fuel)
+
+
+if not os.environ.get("GROCERYFBI_NO_JOBS"):
+    jobs.start(settings)
 
 
 def _token():
@@ -103,6 +117,26 @@ def edit_usual(uid: int, u: UsualPatch):
 def remove_usual(uid: int):
     db.delete_usual(uid)
     return {"ok": True}
+
+
+@app.get("/api/usuals/{uid}/check", dependencies=[Depends(household)])
+def check_usual(uid: int):
+    """What this usual matches at each store right now, plus other search results to help fix it."""
+    from .prices import find_price, matches
+    u = db.get_usual(uid)
+    if not u:
+        raise HTTPException(404, "No such item")
+    home, _ = settings()
+    out = []
+    for chain, store in compare.stores_for(home):
+        try:
+            results = chain.search(store["id"], u["search"], 8)
+        except Exception:
+            out.append({"store": store["name"], "error": True})
+            continue
+        match = next((r for r in results if matches(r["name"], u["must"])), None)
+        out.append({"store": store["name"], "match": match, "others": [r for r in results if r is not match][:5]})
+    return out
 
 
 # ---------- lists ----------
@@ -199,6 +233,153 @@ def specials():
     return compare.specials(home)
 
 
+# ---------- settings ----------
+
+def geocode(address):
+    """(lat, lon, label) for an NZ address. Also accepts "lat, lon" typed directly."""
+    import re
+    m = re.fullmatch(r"\s*(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)\s*", address)
+    if m:
+        return float(m.group(1)), float(m.group(2)), address.strip()
+    base = re.sub(r"^\s*\d+[a-zA-Z]?\s+", "", address.strip())          # drop a house number
+    tries = [address, base, re.sub(r"\bSt\b\.?\s+(?=[A-Z])", "Saint ", base),  # St Georges -> Saint Georges
+             re.sub(r"\bSt\b\.?\s+(?=[A-Z])", "Saint ", base).replace("s Street", " Street").replace("s Road", " Road")]
+    for q in dict.fromkeys(tries):
+        params = urllib.parse.urlencode({"q": q, "format": "json", "limit": 1, "countrycodes": "nz"})
+        req = urllib.request.Request(f"https://nominatim.openstreetmap.org/search?{params}", headers={"User-Agent": "GroceryFBI/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            hits = json.load(r)
+        if hits:
+            return float(hits[0]["lat"]), float(hits[0]["lon"]), hits[0]["display_name"]
+    raise HTTPException(400, "Couldn't find that address. Try the street and suburb, or paste the map pin numbers (lat, lon).")
+
+
+@app.get("/api/settings", dependencies=[Depends(household)])
+def get_settings():
+    home, fuel = settings()
+    st = db.get_settings()
+    return {"weekly_budget": st["weekly_budget"], "fuel_price": fuel, "cars": CARS,
+            "flyer_stores": [{"name": n, "address": v.get("address", ""),
+                              "km": round(km(home, (v["lat"], v["lon"])), 1)} for n, v in (st.get("flyer_stores") or {}).items()],
+            "chains": [{"chain": c.chain, "store": (db.cached_store(c.chain, 1e12) or {}).get("name")} for c in CHAINS]}
+
+
+class SettingsIn(BaseModel):
+    weekly_budget: float | None = None
+    fuel_price: float | None = None
+
+
+@app.put("/api/settings", dependencies=[Depends(household)])
+def put_settings(body: SettingsIn):
+    if body.weekly_budget is not None:
+        db.set_setting("weekly_budget", max(0, body.weekly_budget))
+    if body.fuel_price is not None:
+        db.set_setting("fuel_price", max(0.5, body.fuel_price))
+    return get_settings()
+
+
+class FlyerStoreIn(BaseModel):
+    name: str
+    address: str
+
+
+@app.post("/api/flyer-stores", dependencies=[Depends(household)])
+def add_flyer_store(body: FlyerStoreIn):
+    lat, lon, found = geocode(body.address)
+    st = db.get_settings().get("flyer_stores") or {}
+    st[body.name.strip()] = {"lat": lat, "lon": lon, "address": found}
+    db.set_setting("flyer_stores", st)
+    return get_settings()
+
+
+@app.delete("/api/flyer-stores/{name}", dependencies=[Depends(household)])
+def remove_flyer_store(name: str):
+    st = db.get_settings().get("flyer_stores") or {}
+    st.pop(name, None)
+    db.set_setting("flyer_stores", st)
+    return get_settings()
+
+
+# ---------- flyers ----------
+
+@app.post("/api/flyers", dependencies=[Depends(household)])
+async def upload_flyer(store: str = Form(...), photo: UploadFile = File(...)):
+    image = await photo.read()
+    try:
+        items = ai.read_flyer(db.list_usuals(), image, photo.content_type or "image/jpeg")
+    except ai.AINotAvailable:
+        raise HTTPException(503, "Reading flyers needs the AI to be set up (see README).")
+    db.add_flyer_items(store, items)
+    return {"store": store, "items": db.flyer_items(store)}
+
+
+@app.get("/api/flyers", dependencies=[Depends(household)])
+def flyers():
+    return db.flyer_items()
+
+
+# ---------- shops and savings ----------
+
+class ShopIn(BaseModel):
+    list_id: int | None = None
+    plan: str
+    total: float
+    saved: float = 0
+
+
+@app.post("/api/shops", dependencies=[Depends(household)])
+def add_shop(body: ShopIn):
+    return {"id": db.add_shop(body.list_id, body.plan, body.total, max(0, body.saved))}
+
+
+@app.delete("/api/shops/{sid}", dependencies=[Depends(household)])
+def remove_shop(sid: int):
+    db.delete_shop(sid)
+    return {"ok": True}
+
+
+@app.get("/api/savings", dependencies=[Depends(household)])
+def savings():
+    now = time.localtime()
+    week_start = time.mktime((now.tm_year, now.tm_mon, now.tm_mday - now.tm_wday, 0, 0, 0, 0, 0, -1))
+    month_start = time.mktime((now.tm_year, now.tm_mon, 1, 0, 0, 0, 0, 0, -1))
+    shops = db.list_shops(time.time() - 120 * 86400)
+    week = [x for x in shops if x["created"] >= week_start]
+    month = [x for x in shops if x["created"] >= month_start]
+    return {
+        "budget": db.get_settings()["weekly_budget"],
+        "week_spent": round(sum(x["total"] for x in week), 2),
+        "month_spent": round(sum(x["total"] for x in month), 2),
+        "month_saved": round(sum(x["saved"] for x in month), 2),
+        "all_saved": round(sum(x["saved"] for x in shops), 2),
+        "shops": shops[:30],
+    }
+
+
+# ---------- alerts ----------
+
+@app.get("/api/push/key", dependencies=[Depends(household)])
+def push_key():
+    return {"key": push.public_key_b64()}
+
+
+class SubIn(BaseModel):
+    endpoint: str
+    keys: dict
+
+
+@app.post("/api/push/subscribe", dependencies=[Depends(household)])
+def push_subscribe(sub: SubIn):
+    db.add_push(sub.model_dump())
+    return {"ok": True}
+
+
+@app.post("/api/push/test", dependencies=[Depends(household)])
+def push_test():
+    n = push.notify_all("GroceryFBI alerts are on", "You'll hear when a usual item hits its lowest price.")
+    return {"sent": n}
+
+
 # ---------- the app itself ----------
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -207,6 +388,11 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.get("/manifest.webmanifest")
 def manifest():
     return FileResponse(os.path.join(STATIC, "manifest.webmanifest"), media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+def service_worker():
+    return FileResponse(os.path.join(STATIC, "sw.js"), media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/")

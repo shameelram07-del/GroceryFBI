@@ -5,7 +5,9 @@ import os
 import sqlite3
 import time
 
-DB_PATH = os.environ.get("GROCERYFBI_DB", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "groceryfbi.db"))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.environ.get("GROCERYFBI_DATA", ROOT)
+DB_PATH = os.path.join(DATA_DIR, "groceryfbi.db")
 
 # Starting usuals. "aliases" are words the family might write on a list.
 SEED_USUALS = [
@@ -47,6 +49,18 @@ def init():
             PRIMARY KEY (store_id, usual_id));
         CREATE TABLE IF NOT EXISTS stores (
             chain TEXT PRIMARY KEY, data TEXT NOT NULL, fetched REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS price_history (
+            store_id TEXT NOT NULL, usual_id INTEGER NOT NULL, day TEXT NOT NULL, price REAL NOT NULL,
+            PRIMARY KEY (store_id, usual_id, day));
+        CREATE TABLE IF NOT EXISTS shops (
+            id INTEGER PRIMARY KEY, created REAL NOT NULL, list_id INTEGER, plan TEXT NOT NULL,
+            total REAL NOT NULL, saved REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, data TEXT NOT NULL, created REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS alerts_sent (usual_id INTEGER NOT NULL, week TEXT NOT NULL, PRIMARY KEY (usual_id, week));
+        CREATE TABLE IF NOT EXISTS flyer_items (
+            id INTEGER PRIMARY KEY, store TEXT NOT NULL, product TEXT NOT NULL, price REAL NOT NULL,
+            usual_id INTEGER, added REAL NOT NULL, expires REAL NOT NULL);
         """)
         if not con.execute("SELECT 1 FROM usuals LIMIT 1").fetchone():
             con.executemany(
@@ -132,6 +146,98 @@ def store_price(store_id, uid, p):
     with connect() as con:
         con.execute("INSERT OR REPLACE INTO prices VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (store_id, uid, time.time(), 1 if p else 0, p and p["name"], p and p["price"], p and p["special"]))
+        if p:
+            con.execute("INSERT OR REPLACE INTO price_history VALUES (?, ?, ?, ?)",
+                        (store_id, uid, time.strftime("%Y-%m-%d"), p["price"]))
+
+
+def history(store_id, uid, days=84):
+    """[(day, price)] oldest first, for the last `days` days."""
+    since = time.strftime("%Y-%m-%d", time.localtime(time.time() - days * 86400))
+    with connect() as con:
+        return [(r["day"], r["price"]) for r in con.execute(
+            "SELECT day, price FROM price_history WHERE store_id = ? AND usual_id = ? AND day >= ? ORDER BY day",
+            (store_id, uid, since))]
+
+
+# ---------- settings ----------
+
+DEFAULT_SETTINGS = {"weekly_budget": 250.0, "fuel_price": None}
+
+
+def get_settings():
+    out = dict(DEFAULT_SETTINGS)
+    with connect() as con:
+        for r in con.execute("SELECT key, value FROM settings"):
+            out[r["key"]] = json.loads(r["value"])
+    return out
+
+
+def set_setting(key, value):
+    with connect() as con:
+        con.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, json.dumps(value)))
+
+
+# ---------- shops (for the savings page) ----------
+
+def add_shop(list_id, plan, total, saved):
+    with connect() as con:
+        cur = con.execute("INSERT INTO shops (created, list_id, plan, total, saved) VALUES (?, ?, ?, ?, ?)",
+                          (time.time(), list_id, plan, total, saved))
+        return cur.lastrowid
+
+
+def list_shops(since=0):
+    with connect() as con:
+        return [dict(r) for r in con.execute("SELECT * FROM shops WHERE created >= ? ORDER BY created DESC", (since,))]
+
+
+def delete_shop(sid):
+    with connect() as con:
+        con.execute("DELETE FROM shops WHERE id = ?", (sid,))
+
+
+# ---------- push alerts ----------
+
+def add_push(sub):
+    with connect() as con:
+        con.execute("INSERT OR REPLACE INTO push_subs VALUES (?, ?, ?)", (sub["endpoint"], json.dumps(sub), time.time()))
+
+
+def remove_push(endpoint):
+    with connect() as con:
+        con.execute("DELETE FROM push_subs WHERE endpoint = ?", (endpoint,))
+
+
+def list_push():
+    with connect() as con:
+        return [json.loads(r["data"]) for r in con.execute("SELECT data FROM push_subs")]
+
+
+def alert_once(uid, week):
+    """True the first time this usual is alerted in this week."""
+    with connect() as con:
+        cur = con.execute("INSERT OR IGNORE INTO alerts_sent VALUES (?, ?)", (uid, week))
+        return cur.rowcount == 1
+
+
+# ---------- flyer specials (DH and other stores without a website) ----------
+
+def add_flyer_items(store, items, days=7):
+    now = time.time()
+    with connect() as con:
+        con.execute("DELETE FROM flyer_items WHERE store = ?", (store,))
+        con.executemany("INSERT INTO flyer_items (store, product, price, usual_id, added, expires) VALUES (?, ?, ?, ?, ?, ?)",
+                        [(store, i["product"], i["price"], i.get("usual_id"), now, now + days * 86400) for i in items])
+
+
+def flyer_items(store=None):
+    q, args = "SELECT * FROM flyer_items WHERE expires > ?", [time.time()]
+    if store:
+        q += " AND store = ?"
+        args.append(store)
+    with connect() as con:
+        return [dict(r) for r in con.execute(q + " ORDER BY store, product", args)]
 
 
 def cached_store(chain, max_age):

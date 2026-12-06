@@ -102,3 +102,61 @@ def simple_read(usuals, text):
         out.append({"said": raw.strip(), "qty": qty, "usual_ids": ids,
                     "new_item": "" if ids else line.title(), "search": "" if ids else line})
     return out
+
+
+FLYER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "product": {"type": "string", "description": "Product as printed, with brand and size"},
+                    "price": {"type": "number", "description": "Price in NZ dollars for one unit or per kg as printed"},
+                    "usual_id": {"type": "integer", "description": "Id of the usual item this is, or 0 if none"},
+                },
+                "required": ["product", "price", "usual_id"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["items"],
+    "additionalProperties": False,
+}
+
+FLYER_SYSTEM = """You read New Zealand supermarket specials flyers and mailers.
+
+Rules:
+- One entry per product with a clear price. Skip items with no readable price.
+- "2 for $5" means $2.50 each. "$3.99 kg" is a per-kg price.
+- Match to a usual item only when it is clearly the same product (same brand and similar size). Otherwise usual_id is 0."""
+
+
+def read_flyer(usuals, image, media_type):
+    """Returns [{product, price, usual_id or None}] from a flyer photo."""
+    try:
+        client = anthropic.Anthropic()
+        response = client.beta.messages.create(
+            model=MODEL,
+            max_tokens=16000,
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            system=FLYER_SYSTEM,
+            output_config={"effort": "low", "format": {"type": "json_schema", "schema": FLYER_SCHEMA}},
+            messages=[{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": media_type,
+                                             "data": base64.standard_b64encode(image).decode()}},
+                {"type": "text", "text": f"Usual items:\n{_catalog(usuals)}\n\nList the specials in this flyer."},
+            ]}],
+        )
+    except (anthropic.AuthenticationError, anthropic.PermissionDeniedError, TypeError) as e:
+        raise AINotAvailable(str(e)) from e
+    except anthropic.APIConnectionError as e:
+        raise AINotAvailable(f"Could not reach the AI service: {e}") from e
+    if response.stop_reason == "refusal":
+        raise AINotAvailable("The AI declined to read this flyer.")
+    text_out = next((b.text for b in response.content if b.type == "text"), "")
+    ids = {u["id"] for u in usuals}
+    return [{"product": i["product"], "price": i["price"], "usual_id": i["usual_id"] if i["usual_id"] in ids else None}
+            for i in json.loads(text_out)["items"] if i["price"] > 0]

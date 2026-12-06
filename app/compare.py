@@ -4,7 +4,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
 
-from . import db
+from . import db, deals
 from .prices import CHAINS, find_price, road_km
 
 PRICE_MAX_AGE = 6 * 3600       # re-check prices every 6 hours
@@ -59,6 +59,30 @@ def price_table(stores, usuals):
     return table
 
 
+def flyer_stores():
+    """Stores without a website (like DH) whose specials came from a flyer photo.
+
+    Returns [(store, {usual_id: price dict})] for flyer stores with a known location.
+    """
+    places = db.get_settings().get("flyer_stores") or {}
+    out = []
+    for name, loc in places.items():
+        prices = {}
+        for it in db.flyer_items(name):
+            if it["usual_id"] and (it["usual_id"] not in prices or it["price"] < prices[it["usual_id"]]["price"]):
+                prices[it["usual_id"]] = {"name": it["product"], "price": it["price"], "special": "Flyer"}
+        if prices and loc.get("lat") is not None:
+            out.append(({"chain": "Flyer", "id": f"flyer:{name}", "name": name, "address": loc.get("address", ""),
+                         "lat": loc["lat"], "lon": loc["lon"]}, prices))
+    return out
+
+
+def with_deal(store_id, uid, item):
+    if item.get("price") is not None and not item.get("estimate") and not store_id.startswith("flyer:"):
+        item["deal"] = deals.verdict(store_id, uid, item["price"])
+    return item
+
+
 def fuel_cost(dist_km, car, fuel_price):
     return dist_km * car["l_per_100km"] / 100 * fuel_price
 
@@ -97,8 +121,8 @@ def plan(lines, home, car, fuel_price):
                               "product": "Not found here: price from another store", "special": "", "estimate": True})
                 continue
             total += p["price"] * l["qty"]
-            items.append({"usual_id": uid, "name": l["usual"]["name"], "qty": l["qty"],
-                          "price": p["price"], "product": p["name"], "special": p["special"]})
+            items.append(with_deal(s["id"], uid, {"usual_id": uid, "name": l["usual"]["name"], "qty": l["qty"],
+                                                  "price": p["price"], "product": p["name"], "special": p["special"]}))
         fuel = fuel_cost(dist, car, fuel_price)
         singles.append({"store": s, "items": items, "groceries": round(total, 2), "missing": missing,
                         "km": round(dist, 1), "fuel": round(fuel, 2), "total": round(total + fuel, 2)})
@@ -106,9 +130,15 @@ def plan(lines, home, car, fuel_price):
     best = min(singles, key=lambda x: x["total"])
     lines = lines_known
 
+    # Flyer stores (like DH) only carry some items, so they only appear as part of a split.
+    candidates = [s for _, s in stores]
+    for fs, prices in flyer_stores():
+        table[fs["id"]] = prices
+        candidates.append(fs)
+
     # Two-stop split: each item from the cheaper of the pair, one trip home -> A -> B -> home.
     split = None
-    for (ca, a), (cb, b) in combinations(stores, 2):
+    for a, b in combinations(candidates, 2):
         stops = {a["id"]: {"store": a, "items": [], "groceries": 0.0}, b["id"]: {"store": b, "items": [], "groceries": 0.0}}
         ok = True
         for l in lines:
@@ -119,8 +149,8 @@ def plan(lines, home, car, fuel_price):
                 ok = False
                 break
             sid, p = min(opts, key=lambda o: o[1]["price"])
-            stops[sid]["items"].append({"usual_id": uid, "name": l["usual"]["name"], "qty": l["qty"],
-                                        "price": p["price"], "product": p["name"], "special": p["special"]})
+            stops[sid]["items"].append(with_deal(sid, uid, {"usual_id": uid, "name": l["usual"]["name"], "qty": l["qty"],
+                                                            "price": p["price"], "product": p["name"], "special": p["special"]}))
             stops[sid]["groceries"] += p["price"] * l["qty"]
         if not ok or not all(st["items"] for st in stops.values()):
             continue
@@ -150,18 +180,28 @@ def plan(lines, home, car, fuel_price):
     }
 
 
-def specials(home, limit=6):
-    """Usual items that are on special at the nearest stores right now."""
+def specials(home, limit=8):
+    """Usual items on special at the nearest stores, with a real-deal check."""
     stores = stores_for(home)
     usuals = db.list_usuals()
     table = price_table(stores, usuals)
+    for fs, prices in flyer_stores():
+        stores.append((None, fs))
+        table[fs["id"]] = prices
     out = []
     for u in usuals:
         best = None
         for _, s in stores:
             p = table[s["id"]].get(u["id"])
             if p and p != "error" and (best is None or p["price"] < best["price"]):
-                best = {**p, "store": s["name"]}
-        if best and best["special"]:
-            out.append({"name": u["name"], "price": best["price"], "store": best["store"], "special": best["special"]})
+                best = {**p, "store": s["name"], "store_id": s["id"]}
+        if not best:
+            continue
+        deal = None if best["store_id"].startswith("flyer:") else deals.verdict(best["store_id"], u["id"], best["price"])
+        if best["special"] or (deal and deal["kind"] in ("low", "good")):
+            out.append({"usual_id": u["id"], "name": u["name"], "price": best["price"], "store": best["store"],
+                        "special": best["special"], "deal": deal})
+    # Real deals first, "normal price" specials last.
+    rank = {"low": 0, "good": 1, None: 2, "normal": 3}
+    out.sort(key=lambda x: rank[(x["deal"] or {}).get("kind")])
     return out[:limit]

@@ -78,7 +78,7 @@ textarea { min-height: 150px; resize: vertical; }
 .qty span { min-width: 22px; text-align: center; font-variant-numeric: tabular-nums; }
 .x { background: none; color: var(--mute); font-size: 22px; width: 36px; height: 36px; }
 
-#tabs { position: fixed; left: 0; right: 0; bottom: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); background: rgba(255, 255, 255, .96); border-top: 1px solid #edf0ee; padding: 6px 8px calc(env(safe-area-inset-bottom, 0px) + 8px); backdrop-filter: blur(10px); }
+#tabs { position: fixed; left: 0; right: 0; bottom: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); background: rgba(255, 255, 255, .96); border-top: 1px solid #edf0ee; padding: 6px 8px calc(env(safe-area-inset-bottom, 0px) + 8px); backdrop-filter: blur(10px); }
 #tabs button { background: none; display: flex; flex-direction: column; align-items: center; gap: 3px; font-size: 11px; font-weight: 600; color: var(--mute); padding-top: 6px; height: 52px; }
 #tabs button svg { width: 22px; height: 22px; }
 #tabs button.on { color: var(--green); font-weight: 800; }
@@ -86,3 +86,11 @@ textarea { min-height: 150px; resize: vertical; }
 .spinner.dark { border-color: rgba(15,42,29,.2); border-top-color: var(--deep); }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 3s; } }
+
+.deal { display: inline-block; font-size: 12px; font-weight: 700; margin-top: 3px; padding: 1px 7px; border-radius: 999px; }
+.deal.low, .deal.good { background: var(--mint); color: #0b4d30; }
+.deal.normal { background: var(--soft); color: var(--mute); }
+.linkish { background: none; text-align: left; padding: 0; color: inherit; font: inherit; font-weight: 600; font-size: 15px; cursor: pointer; }
+.card form.row > * { flex: 1 1 160px; }
+.card form.row .btn { flex: 1 1 100%; height: 48px; }
+select { width: 100%; background: #fff; color: var(--ink); }
