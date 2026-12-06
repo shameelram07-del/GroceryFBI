@@ -1,2 +1,4 @@
 home.json
 __pycache__/
+groceryfbi.db
+.env
