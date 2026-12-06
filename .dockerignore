@@ -4,3 +4,4 @@ __pycache__
 home.json
 tests
 .env
+vapid_private.pem

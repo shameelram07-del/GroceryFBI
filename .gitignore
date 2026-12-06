@@ -2,3 +2,4 @@ home.json
 __pycache__/
 groceryfbi.db
 .env
+vapid_private.pem
