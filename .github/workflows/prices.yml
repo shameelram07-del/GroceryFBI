@@ -1,0 +1,58 @@
+name: Prices and app
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"   # every 6 hours
+  workflow_dispatch:
+  push:
+    branches: [claude/beautiful-euler-p22go4]
+    paths: ["site/**", "crawler/**", ".github/workflows/prices.yml"]
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: prices
+  cancel-in-progress: false
+
+jobs:
+  crawl-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get price history
+        run: |
+          if git ls-remote --exit-code --heads origin price-data >/dev/null; then
+            git clone --depth 1 --branch price-data "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" hist
+          else
+            mkdir hist && cd hist && git init -b price-data
+            git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          fi
+
+      - name: Crawl prices
+        run: python3 crawler/crawl.py --hist hist --out site/data
+
+      - name: Save price history
+        working-directory: hist
+        run: |
+          git config user.name "groceryfbi-bot"
+          git config user.email "groceryfbi-bot@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -q -m "Prices $(date -u +%F_%H%M)"
+          # keep the branch small: squash to one commit
+          git checkout -q --orphan tmp && git commit -q -m "Price history $(date -u +%F)" && git branch -D price-data -q 2>/dev/null; git branch -m price-data
+          git push -f origin price-data
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

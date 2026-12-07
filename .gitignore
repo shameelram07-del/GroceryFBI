@@ -3,3 +3,4 @@ __pycache__/
 groceryfbi.db
 .env
 vapid_private.pem
+site/data/

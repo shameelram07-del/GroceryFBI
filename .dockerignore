@@ -1,7 +1,0 @@
-.git
-__pycache__
-*.db
-home.json
-tests
-.env
-vapid_private.pem
