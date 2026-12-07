@@ -162,7 +162,12 @@ def history(store_id, uid, days=84):
 
 # ---------- settings ----------
 
-DEFAULT_SETTINGS = {"weekly_budget": 250.0, "fuel_price": None}
+DEFAULT_SETTINGS = {
+    "weekly_budget": 250.0,
+    "fuel_price": None,
+    # Stores with no online prices; their specials come from flyer photos.
+    "flyer_stores": {"DH Supermarket": {"lat": -36.9792931, "lon": 174.8510423, "address": "Station Road, Papatoetoe"}},
+}
 
 
 def get_settings():
